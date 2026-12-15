@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+from io import BytesIO
 import json
 from pathlib import Path
 
@@ -33,14 +34,19 @@ def local_to_utc(labels: pd.Series) -> pd.DatetimeIndex:
     return timestamps
 
 
+def valid_actuals(values: pd.Series) -> pd.Series:
+    return np.isfinite(values) & values.gt(0) & values.lt(120_000)
+
+
 def load_archive(directory: Path) -> tuple[pd.Series, dict]:
     manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
     fragments = []
     for item in manifest["files"]:
         path = directory / item["fixture"]
-        if hashlib.sha256(path.read_bytes()).hexdigest() != item["fixture_sha256"]:
+        content = path.read_bytes()
+        if hashlib.sha256(content).hexdigest() != item["fixture_sha256"]:
             raise ValueError(f"Fixture checksum mismatch: {path.name}")
-        frame = pd.read_csv(path, dtype=str, keep_default_na=False)
+        frame = pd.read_csv(BytesIO(content), compression="gzip" if path.suffix == ".gz" else None, dtype=str, keep_default_na=False)
         if len(frame) != item["rows"]:
             raise ValueError(f"Fixture row count mismatch: {path.name}")
         fragments.append(frame)
@@ -48,7 +54,7 @@ def load_archive(directory: Path) -> tuple[pd.Series, dict]:
     time = local_to_utc(frame["start_local"])
     normalized = frame["load_source_mwh"].str.replace(",", "", regex=False).str.strip()
     observed = pd.to_numeric(normalized, errors="coerce")
-    valid = np.isfinite(observed) & (observed > 0) & (observed < 120_000)
+    valid = valid_actuals(observed)
     unexplained_invalid = int((~valid & ~normalized.isin({"", "-", "–", "n/e", "N/A"})).sum())
     load = pd.Series(observed.where(valid).to_numpy(), index=time, name="load_mwh")
     reference = pd.date_range(START_LOCAL.tz_convert(UTC), END_LOCAL.tz_convert(UTC),
@@ -106,7 +112,8 @@ def issue_features(load: pd.Series) -> pd.DataFrame:
 
 
 def train_and_predict(rows: pd.DataFrame, from_date: pd.Timestamp, until_date: pd.Timestamp) -> pd.DataFrame:
-    fit = rows[rows["target_utc"] <= from_date - 2 * HOUR].dropna(subset=[*FEATURES, "actual_mwh"])
+    fit = rows.loc[(rows["target_utc"] <= from_date - 2 * HOUR) & valid_actuals(rows["actual_mwh"])
+                   & np.isfinite(rows[FEATURES]).all(axis=1)]
     predict = rows[rows["issue_utc"].between(from_date, until_date, inclusive="left")].copy()
     if fit.empty or predict.empty or fit["target_utc"].max() + HOUR >= predict["issue_utc"].min():
         raise ValueError("Training labels do not strictly precede evaluation issue time")
@@ -114,16 +121,19 @@ def train_and_predict(rows: pd.DataFrame, from_date: pd.Timestamp, until_date: p
                                           max_leaf_nodes=31, early_stopping=False, random_state=17)
     with threadpool_limits(limits=2):
         model.fit(fit[FEATURES], fit["actual_mwh"])
-        ready = predict[FEATURES].notna().all(axis=1)
+        ready = np.isfinite(predict[FEATURES]).all(axis=1)
         predict["model_mwh"] = np.nan
-        predict.loc[ready, "model_mwh"] = model.predict(predict.loc[ready, FEATURES])
+        if ready.any():
+            predict.loc[ready, "model_mwh"] = model.predict(predict.loc[ready, FEATURES])
     predict["baseline_mwh"] = predict["lag_168h"]
     predict["train_last_target_utc"] = fit["target_utc"].max()
     return predict
 
 
 def comparison(predictions: pd.DataFrame) -> pd.DataFrame:
-    scored = predictions.dropna(subset=["actual_mwh", "baseline_mwh", "model_mwh"]).copy()
+    scored = predictions.loc[valid_actuals(predictions["actual_mwh"])
+                             & np.isfinite(predictions["baseline_mwh"])
+                             & np.isfinite(predictions["model_mwh"])].copy()
     for model in ("baseline", "model"):
         scored[f"{model}_ae"] = (scored["actual_mwh"] - scored[f"{model}_mwh"]).abs()
     return scored
@@ -150,17 +160,22 @@ def feed_quality(expected: pd.DatetimeIndex, feed: pd.Series,
     duplicate = int(feed.index.duplicated().sum())
     deduped = feed[~feed.index.duplicated(keep="last")]
     aligned = deduped.reindex(expected)
-    values = aligned.to_numpy(dtype=float)
-    valid = pd.Series(np.isfinite(values) & (values > 0) & (values < 120_000), index=expected)
+    valid = valid_actuals(aligned)
     missing = int((~valid).sum())
     lagged_count = None
+    unknown_arrivals = 0
     if received_at is not None:
         arrived = received_at[~received_at.index.duplicated(keep="last")].reindex(expected)
         deadline = pd.Series(expected + 2 * HOUR, index=expected)
         lagged_count = int((arrived > deadline).sum())
+        unknown_arrivals = int(arrived.isna().sum())
     unexpected = int(len(deduped.index.difference(expected)))
-    return {"missing_or_invalid": missing, "duplicate_rows": duplicate, "unexpected_timestamps": unexpected,
-            "late_reports": lagged_count, "feed_alert": bool(missing or duplicate or unexpected or lagged_count)}
+    quality = {"missing_or_invalid": missing, "duplicate_rows": duplicate, "unexpected_timestamps": unexpected,
+            "late_reports": lagged_count,
+            "feed_alert": bool(missing or duplicate or unexpected or lagged_count or unknown_arrivals)}
+    if unknown_arrivals:
+        quality["missing_receipt_metadata"] = unknown_arrivals
+    return quality
 
 
 def model_signal(frame: pd.DataFrame, thresholds: dict) -> dict:
@@ -192,12 +207,21 @@ def calibrate(validation_predictions: pd.DataFrame) -> dict:
 
 def rolling_holdout(predictions: pd.DataFrame, thresholds: dict) -> pd.DataFrame:
     """Holdout signal history; no recalibration on holdout actuals."""
-    actuals = predictions.set_index("target_utc")["actual_mwh"]
+    actuals = predictions.set_index("target_utc")["actual_mwh"].sort_index()
+    if actuals.empty:
+        raise ValueError("No predictions to monitor")
+    if actuals.index.tz is None or actuals.index.has_duplicates or actuals.index.hasnans:
+        raise ValueError("Monitoring requires distinct timezone-aware hourly targets")
+    actuals.index = actuals.index.tz_convert(UTC)
+    if not actuals.index.equals(actuals.index.floor("h")):
+        raise ValueError("Monitoring targets must align to UTC hours")
+    grid = pd.date_range(actuals.index.min().floor("D"), actuals.index.max(), freq="h")
+    actuals = actuals.reindex(grid)
     pair_errors = comparison(predictions).set_index("target_utc")[["model_ae", "baseline_ae"]].reindex(actuals.index)
     errors = pair_errors.rolling(WINDOW_HOURS, min_periods=WINDOW_HOURS).mean()
     result = errors.rename(columns={"model_ae": "candidate_mae_mwh", "baseline_ae": "baseline_mae_mwh"})
     result["paired_hours"] = pair_errors["model_ae"].notna().astype(int).rolling(WINDOW_HOURS).sum()
-    result["missing_actuals"] = actuals.isna().astype(int).rolling(WINDOW_HOURS).sum()
+    result["missing_actuals"] = (~valid_actuals(actuals)).astype(int).rolling(WINDOW_HOURS).sum()
     result = result.loc[(result.index.hour == 23) & result["paired_hours"].notna()].copy()
     result["mae_ratio"] = result["candidate_mae_mwh"] / result["baseline_mae_mwh"].replace(0, np.nan)
     result["feed_alert"] = result["missing_actuals"] > 0

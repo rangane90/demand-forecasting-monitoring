@@ -167,3 +167,35 @@ def test_rolling_monitor_preserves_frozen_thresholds_and_full_windows(replay):
     assert pd.isna(interrupted.iloc[0].model_alert)
     assert interrupted.iloc[1:].model_alert.notna().all()
     assert thresholds == calibrate(dev)
+
+
+@pytest.mark.parametrize("drop_instead", [True, False])
+def test_missing_or_nonfinite_actual_at_first_window_is_a_feed_alert(replay, drop_instead):
+    _, dev, holdout = replay
+    frame = holdout.iloc[:240].copy()
+    if drop_instead:
+        frame = frame.drop(frame.index[15])
+    else:
+        frame.loc[frame.index[15], "actual_mwh"] = np.inf
+    first = rolling_holdout(frame, calibrate(dev)).iloc[0]
+    assert first.window_end_inclusive_utc == pd.Timestamp("2025-01-07 23:00", tz=UTC)
+    assert first.paired_hours == 167 and first.missing_actuals == 1
+    assert first.feed_alert and pd.isna(first.model_alert)
+
+
+def test_all_evaluation_features_missing_keeps_baseline_available(replay):
+    features, _, original = replay
+    changed = features.copy()
+    changed.loc[changed.issue_utc.ge(HOLDOUT_START), "lag_48h"] = np.inf
+    predicted = train_and_predict(changed, HOLDOUT_START, END_LOCAL.tz_convert(UTC).floor("D"))
+    assert len(predicted) == len(original) and predicted.model_mwh.isna().all()
+    np.testing.assert_array_equal(predicted.baseline_mwh, original.baseline_mwh)
+
+
+def test_partial_receipt_evidence_is_not_confirmation_of_timely_data():
+    expected = pd.date_range("2025-01-01", periods=5, freq="h", tz=UTC)
+    feed = pd.Series(40_000, index=expected)
+    arrivals = pd.Series(expected[:-1] + HOUR, index=expected[:-1])
+    quality = feed_quality(expected, feed, arrivals)
+    assert quality["late_reports"] == 0
+    assert quality["missing_receipt_metadata"] == 1 and quality["feed_alert"]
